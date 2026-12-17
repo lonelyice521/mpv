@@ -328,7 +328,7 @@ if cc.get_id() == 'gcc'
     flags +='-Wno-unused-result'
 endif
 
-darwin = host_machine.system() == 'darwin'
+darwin = host_machine.system() in ['darwin', 'ios', 'tvos', 'iossimulator', 'tvossimulator']
 win32 = host_machine.system() == 'cygwin' or host_machine.system() == 'windows'
 posix = not win32
 
@@ -1376,6 +1376,14 @@ endif
 
 if features['vulkan'] and features['x11']
      sources += files('video/out/vulkan/context_xlib.c')
+endif
+
+# Apple TV / iOS: Vulkan via MoltenVK into an external CAMetalLayer (wid).
+# Gated on the tvOS/iOS host system so it is only built for those targets.
+apple_tv_vk = host_machine.system() in ['ios', 'tvos', 'iossimulator', 'tvossimulator']
+features += {'apple-tv-vk': apple_tv_vk and features['vulkan']}
+if features['apple-tv-vk']
+    sources += files('video/out/vulkan/context_apple_tv.m')
 endif
 
 features += {'vk-khr-display': vulkan.type_name() == 'internal' or
