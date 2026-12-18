@@ -23,9 +23,12 @@
 // passes its pointer as `wid`, and owns its lifetime. mpv only renders into
 // it and presents via MoltenVK's VK_EXT_metal_surface.
 //
-// Resizing is driven by the host: the app calls the VOCTRL_EXTERNAL_RESIZE
-// path (vo_gpu_next reconfig -> resize) after updating the layer, and
-// apple_tv_reconfig reads the layer's current drawable size.
+// Resizing is driven by the host updating the layer: the VO thread polls the
+// layer's drawableSize on VOCTRL_CHECK_EVENTS and, when it differs from the
+// current vo->dwidth/dheight, resizes the swapchain and flags VO_EVENT_RESIZE
+// so vo_gpu_next recomputes the video placement (resize(vo)). The app may
+// also ask for a reconfig through VOCTRL_EXTERNAL_RESIZE, which reads the
+// layer's current drawable size in apple_tv_reconfig.
 
 #import <QuartzCore/QuartzCore.h>
 
@@ -45,6 +48,10 @@
 struct priv {
     struct mpvk_ctx vk;
     CAMetalLayer *layer;
+    // Last drawable size we handed to the swapchain (guards against
+    // re-resizing every frame if the swapchain reports a clamped size).
+    int last_w;
+    int last_h;
 };
 
 static void apple_tv_uninit(struct ra_ctx *ctx)
@@ -74,6 +81,11 @@ static int apple_tv_color_depth(struct ra_ctx *ctx)
 
 static bool apple_tv_check_visible(struct ra_ctx *ctx)
 {
+    // Resizing is detected in apple_tv_control() on VOCTRL_CHECK_EVENTS.
+    // Resizing the swapchain from here (inside start_frame) would leave
+    // vo_gpu_next's placement at the old window size, because the VO only
+    // recomputes its source/destination rectangles (resize(vo)) when the
+    // ra_ctx control reports VO_EVENT_RESIZE.
     return true;
 }
 
@@ -154,6 +166,38 @@ static int apple_tv_control(struct ra_ctx *ctx, int *events, int request, void *
 {
     if (request == VOCTRL_UPDATE_RENDER_OPTS) {
         // Nothing host-side to update; the layer is owned by the app.
+        return VO_TRUE;
+    }
+    if (request == VOCTRL_CHECK_EVENTS) {
+        // The host (UIKit/tvOS) owns the CAMetalLayer and can resize its
+        // drawable at any time (first layout after init, rotation, host
+        // relayout). Detect that here, resize the Vulkan swapchain and flag
+        // VO_EVENT_RESIZE. vo_gpu_next's control handler then calls
+        // resize(vo): it recomputes the source/destination rectangles from
+        // the new vo->dwidth/dheight and forwards them to libplacebo
+        // (mppl_video_resize), so the picture fills the new drawable.
+        // Resizing only the swapchain (ra_vk_ctx_resize) is not enough: the
+        // placement stays at the old layout (e.g. 1280x720 inside a
+        // 1920x1080 drawable -> black bars / small centred picture).
+        struct priv *p = ctx->priv;
+        if (p->layer) {
+            CGSize size = p->layer.drawableSize;
+            if (size.width <= 0 || size.height <= 0)
+                size = p->layer.frame.size;
+            int w = (int)size.width, h = (int)size.height;
+            if (w > 0 && h > 0 &&
+                (w != ctx->vo->dwidth || h != ctx->vo->dheight) &&
+                (w != p->last_w || h != p->last_h)) {
+                p->last_w = w;
+                p->last_h = h;
+                if (ra_vk_ctx_resize(ctx, w, h)) {
+                    if (events)
+                        *events |= VO_EVENT_RESIZE | VO_EVENT_EXPOSE;
+                    ctx->vo->want_redraw = true;
+                    return VO_TRUE;
+                }
+            }
+        }
         return VO_TRUE;
     }
     return VO_NOTIMPL;
